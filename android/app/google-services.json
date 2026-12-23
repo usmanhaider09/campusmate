@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "1069771522715",
+    "project_id": "campusmate-45941",
+    "storage_bucket": "campusmate-45941.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:1069771522715:android:7a6a6be34e2d53ec88bc3e",
+        "android_client_info": {
+          "package_name": "com.example.campusmate"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyD2Vk0FJmtNKIOc3IDnIVzdvlM1PSuBHlA"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

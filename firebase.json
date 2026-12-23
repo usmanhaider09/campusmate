@@ -1,0 +1,39 @@
+{
+  "flutter": {
+    "platforms": {
+      "android": {
+        "default": {
+          "projectId": "campusmate-45941",
+          "appId": "1:1069771522715:android:7a6a6be34e2d53ec88bc3e",
+          "fileOutput": "android/app/google-services.json"
+        }
+      },
+      "dart": {
+        "lib/firebase_options.dart": {
+          "projectId": "campusmate-45941",
+          "configurations": {
+            "android": "1:1069771522715:android:7a6a6be34e2d53ec88bc3e",
+            "ios": "1:1069771522715:ios:4986dbba51828b1688bc3e",
+            "macos": "1:1069771522715:ios:4986dbba51828b1688bc3e",
+            "web": "1:1069771522715:web:de6e0f50987baf2d88bc3e",
+            "windows": "1:1069771522715:web:fc396683a5e7120888bc3e"
+          }
+        }
+      }
+    }
+  },
+    "hosting": {
+    "public": "build/web",
+    "ignore": [
+      "firebase.json",
+      "**/.*",
+      "**/node_modules/**"
+    ],
+    "rewrites": [
+      {
+        "source": "**",
+        "destination": "/index.html"
+      }
+    ]
+  }
+}

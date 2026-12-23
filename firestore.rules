@@ -1,0 +1,739 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function me() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function myRole() {
+      return me().role;
+    }
+
+    function isSuperAdmin() {
+      return signedIn() && myRole() == 'superAdmin';
+    }
+
+    function isAdminAny() {
+      return signedIn() && me().role == 'admin' && me().isActive == true;
+    }
+
+    // University admin of exactly this university.
+    function isUniAdmin(uniId) {
+      return isAdminAny() && uniId != null && me().universityId == uniId;
+    }
+
+    function emailVerified() {
+      return signedIn() && request.auth.token.email_verified == true;
+    }
+
+    function myEmail() {
+      return request.auth.token.email.lower();
+    }
+
+    // The signed-in user exists and is not suspended. A suspended account
+    // can still read, but cannot write. (Not used when the profile is first
+    // created, because the profile does not exist yet.)
+    function activeUser() {
+      return signedIn() && me().isActive == true;
+    }
+
+    function universityOk(id) {
+      return id == null
+        || (exists(/databases/$(database)/documents/universities/$(id))
+            && get(/databases/$(database)/documents/universities/$(id)).data.isActive == true);
+    }
+
+    // When a university has `enforceEmailDomain: true`, the signed-in email
+    // must end with the university's `emailDomain`. It is off by default.
+    function emailDomainOk(uniId) {
+      return uniId == null
+        || !exists(/databases/$(database)/documents/universities/$(uniId))
+        || get(/databases/$(database)/documents/universities/$(uniId)).data.get('enforceEmailDomain', false) != true
+        || (get(/databases/$(database)/documents/universities/$(uniId)).data.get('emailDomain', '') is string
+            && get(/databases/$(database)/documents/universities/$(uniId)).data.get('emailDomain', '') != ''
+            && request.auth.token.email.lower().split('@')[1]
+                 == get(/databases/$(database)/documents/universities/$(uniId)).data.emailDomain.lower());
+    }
+
+    // Length limits for the text fields of a profile.
+    function validProfileText(d) {
+      return d.get('name', '') is string && d.get('name', '').size() <= 100
+        && d.get('department', '') is string && d.get('department', '').size() <= 100
+        && d.get('batch', '') is string && d.get('batch', '').size() <= 50;
+    }
+
+    // A student ID is stored as letters and digits only (the app removes
+    // spaces and dashes before saving).
+    function validStudentIdText(s) {
+      return s is string && s.matches('[A-Za-z0-9]{4,30}');
+    }
+
+    // When a profile has a student ID, the lock document
+    // studentIds/{universityId}__{id lowercase} must be written in the same
+    // batch, and it must belong to this user. A lock document can exist only
+    // once, so two students can never have the same ID.
+    function studentIdLockOk(d, uid) {
+      return d.get('studentId', '') == ''
+        || (validStudentIdText(d.studentId)
+            && d.get('universityId', null) is string
+            && existsAfter(/databases/$(database)/documents/studentIds/$(d.universityId + '__' + d.studentId.lower()))
+            && getAfter(/databases/$(database)/documents/studentIds/$(d.universityId + '__' + d.studentId.lower())).data.uid == uid);
+    }
+
+        function validCourse(d) {
+      return d.name is string && d.name.size() > 0 && d.name.size() <= 100
+        && d.code is string && d.code.size() > 0 && d.code.size() <= 30
+        && d.get('kind', 'university') in ['university', 'selfStudy']
+        && d.creditHours is int && d.creditHours <= 6
+        && ((d.get('kind', 'university') == 'selfStudy' && d.creditHours == 0)
+            || (d.get('kind', 'university') == 'university' && d.creditHours >= 1))
+        && d.semester is string && d.semester.size() > 0 && d.semester.size() <= 30;
+    }
+
+    function validAssignment(d) {
+      return d.title is string && d.title.size() > 0 && d.title.size() <= 120
+        && d.courseId is string && d.courseId.size() > 0
+        && d.description is string && d.description.size() <= 2000
+        && d.dueAt is timestamp
+        && d.priority in ['low', 'medium', 'high']
+        && d.isCompleted is bool
+        && (d.reminderAt == null || d.reminderAt is timestamp)
+        && d.notificationId is int;
+    }
+
+    function validAttendance(d) {
+      return d.courseId is string && d.courseId.size() > 0
+        && d.dateKey is string && d.dateKey.size() == 10
+        && d.date is timestamp
+        && d.status in ['attended', 'missed', 'cancelled']
+        && d.note is string && d.note.size() <= 300;
+    }
+
+    function validGrade(d) {
+      return d.courseName is string && d.courseName.size() > 0 && d.courseName.size() <= 100
+        && d.courseCode is string && d.courseCode.size() <= 30
+        && d.creditHours is int && d.creditHours >= 1 && d.creditHours <= 10
+        && d.semester is string && d.semester.size() > 0 && d.semester.size() <= 30
+        && (d.gradeLabel == null || (d.gradeLabel is string && d.gradeLabel.size() <= 10))
+        && (d.customPoints == null
+            || (d.customPoints is number && d.customPoints >= 0 && d.customPoints <= 100))
+        && d.included is bool;
+    }
+
+    // An invite as written by an admin. Super admins can invite admins and
+    // teachers anywhere; a university admin can only invite teachers into
+    // their own university.
+    function inviteOk(d) {
+      return d.email is string
+        && d.email.size() > 3 && d.email.size() <= 254
+        && d.email == d.email.lower()
+        && d.email.matches('.+@.+')
+        && d.role in ['admin', 'teacher']
+        && d.universityId is string
+        && d.status in ['pending', 'revoked']
+        && (isSuperAdmin()
+            || (isUniAdmin(d.universityId) && d.role == 'teacher'));
+    }
+
+    // A university course as written by that university's admin. The
+    // assigned teacher (if any) must be a teacher of the same university.
+    function validMasterCourse(d) {
+      return d.name is string && d.name.size() > 0 && d.name.size() <= 100
+        && d.code is string && d.code.size() > 0 && d.code.size() <= 30
+        && d.creditHours is int && d.creditHours >= 1 && d.creditHours <= 6
+        && d.semester is string && d.semester.size() > 0 && d.semester.size() <= 30
+        && d.isActive is bool
+        && d.universityId is string
+        && isUniAdmin(d.universityId)
+        && (d.get('teacherId', null) == null
+            || (d.teacherId is string
+                && get(/databases/$(database)/documents/users/$(d.teacherId)).data.role == 'teacher'
+                && get(/databases/$(database)/documents/users/$(d.teacherId)).data.universityId == d.universityId));
+    }
+
+    // An exam of the university's exam schedule, written by that
+    // university's admin. Its course must belong to the same university.
+    function validExam(d) {
+      return d.universityId is string
+        && d.courseId is string && d.courseId.size() > 0
+        && d.courseCode is string && d.courseCode.size() <= 30
+        && d.courseName is string && d.courseName.size() > 0 && d.courseName.size() <= 100
+        && d.title is string && d.title.size() > 0 && d.title.size() <= 80
+        && d.startsAt is timestamp
+        && d.durationMinutes is int && d.durationMinutes >= 15 && d.durationMinutes <= 600
+        && d.room is string && d.room.size() <= 60
+        && d.note is string && d.note.size() <= 300
+        && isUniAdmin(d.universityId)
+        && get(/databases/$(database)/documents/masterCourses/$(d.courseId)).data.universityId == d.universityId;
+    }
+
+    // The signed-in user is the (active) teacher assigned to this course.
+    function isCourseTeacher(courseId) {
+      return signedIn()
+        && me().role == 'teacher'
+        && me().isActive == true
+        && get(/databases/$(database)/documents/masterCourses/$(courseId)).data.teacherId == request.auth.uid;
+    }
+
+    function isCourseUniAdmin(courseId) {
+      return isUniAdmin(
+        get(/databases/$(database)/documents/masterCourses/$(courseId)).data.universityId
+      );
+    }
+
+    function validAnnouncement(d) {
+      return d.title is string && d.title.size() > 0 && d.title.size() <= 120
+        && d.body is string && d.body.size() > 0 && d.body.size() <= 2000
+        && d.authorId is string
+        && d.authorName is string;
+    }
+
+    function validCourseAssignment(d) {
+      return d.title is string && d.title.size() > 0 && d.title.size() <= 120
+        && d.description is string && d.description.size() <= 2000
+        && d.dueAt is timestamp
+        && d.authorId is string
+        && (d.get('maxMarks', null) == null
+            || (d.maxMarks is number && d.maxMarks > 0 && d.maxMarks <= 1000))
+        && (d.get('attachmentUrl', '') == ''
+            || (d.attachmentUrl is string
+                && d.attachmentUrl.size() <= 500
+                && d.attachmentUrl.matches('https://.*')));
+    }
+
+    // A student handing in an assignment: a link to their file.
+    function validStudentSubmission(d, uid) {
+      return d.keys().hasOnly(['studentUid', 'studentName', 'studentNumber', 'link', 'note', 'submittedAt', 'updatedAt'])
+        && d.studentUid == uid
+        && d.studentName is string && d.studentName.size() <= 100
+        && d.studentNumber is string && d.studentNumber.size() <= 40
+        && validResubmission(d);
+    }
+
+    // The part of a hand-in that the student can change.
+    function validResubmission(d) {
+      return d.link is string && d.link.size() > 8 && d.link.size() <= 500
+        && d.link.matches('https://.*')
+        && d.note is string && d.note.size() <= 500
+        && d.submittedAt == request.time
+        && d.updatedAt == request.time;
+    }
+
+    // Marks given by the teacher: from 0 up to the assignment's total marks,
+    // if it has one.
+    function marksOk(d, courseId, assignmentId) {
+      let a = get(/databases/$(database)/documents/masterCourses/$(courseId)/assignments/$(assignmentId)).data;
+      return d.feedback is string && d.feedback.size() <= 1000
+        && d.gradedBy is string && d.gradedBy == request.auth.uid
+        && (d.marks == null
+            || (d.marks is number && d.marks >= 0
+                && (a.get('maxMarks', null) == null || d.marks <= a.maxMarks)));
+    }
+
+    function validQuiz(d) {
+      return d.title is string && d.title.size() > 0 && d.title.size() <= 120
+        && d.maxMarks is number && d.maxMarks > 0 && d.maxMarks <= 1000
+        && d.date is timestamp
+        && d.get('kind', 'quiz') in ['quiz', 'midterm', 'final']
+        && d.authorId is string;
+    }
+
+    // How much each part of a course counts towards its total (adds up to 100).
+    function validGradingSettings(d) {
+      return d.assignments is number && d.assignments >= 0 && d.assignments <= 100
+        && d.quizzes is number && d.quizzes >= 0 && d.quizzes <= 100
+        && d.midterm is number && d.midterm >= 0 && d.midterm <= 100
+        && d.finalExam is number && d.finalExam >= 0 && d.finalExam <= 100
+        && d.attendance is number && d.attendance >= 0 && d.attendance <= 100
+        && d.assignments + d.quizzes + d.midterm + d.finalExam + d.attendance == 100;
+    }
+
+    function validQuizResult(d, courseId, quizId) {
+      return d.studentName is string && d.studentName.size() <= 100
+        && d.marks is number && d.marks >= 0
+        && d.marks <= get(/databases/$(database)/documents/masterCourses/$(courseId)/quizzes/$(quizId)).data.maxMarks
+        && d.get('absent', false) is bool
+        && d.gradedBy is string && d.gradedBy == request.auth.uid;
+    }
+
+    // Official attendance of one course on one day. The document id is the
+    // date as yyyy-MM-dd and `records` maps student uid -> status.
+    function validOfficialAttendance(d, day) {
+      return d.date is string && d.date == day && day.size() == 10
+        && d.records is map
+        && d.markedBy is string && d.markedBy == request.auth.uid;
+    }
+
+    // One student's attendance mark for one day. The document id is
+    // {studentUid}_{yyyy-MM-dd}, so a student can read only their own.
+    function validStudentAttendance(d, recId) {
+      return d.studentUid is string
+        && d.date is string && d.date.size() == 10
+        && recId == d.studentUid + '_' + d.date
+        && d.status in ['present', 'absent', 'late']
+        && d.markedBy is string && d.markedBy == request.auth.uid;
+    }
+
+    // A teacher's official result for one enrolled student.
+    function validOfficialGrade(d) {
+      return d.studentName is string && d.studentName.size() <= 100
+        && (d.marks == null || (d.marks is number && d.marks >= 0))
+        && d.outOf is number && d.outOf > 0
+        && (d.marks == null || d.marks <= d.outOf)
+        && d.grade is string && d.grade.size() <= 6
+        && d.remarks is string && d.remarks.size() <= 300
+        && d.gradedBy is string && d.gradedBy == request.auth.uid;
+    }
+
+    // The signed-in user joined this course.
+    function isEnrolled(courseId) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/masterCourses/$(courseId)/enrollments/$(request.auth.uid));
+    }
+
+    // A student joining a course must be active, have a verified email, be
+    // in the course's department (a course without one is open to all), and
+    // present that course's current code.
+    function validEnrollment(d, courseId) {
+      return d.studentName is string
+        && d.joinCode is string && d.joinCode.size() == 6
+        && emailVerified()
+        && me().isActive == true
+        && me().role == 'student'
+        && me().universityId == get(/databases/$(database)/documents/masterCourses/$(courseId)).data.universityId
+        && get(/databases/$(database)/documents/masterCourses/$(courseId)).data.isActive == true
+        && (get(/databases/$(database)/documents/masterCourses/$(courseId)).data.get('department', '') == ''
+            || (me().get('department', '') is string
+                && me().get('department', '').lower()
+                     == get(/databases/$(database)/documents/masterCourses/$(courseId)).data.department.lower()))
+        && exists(/databases/$(database)/documents/courseJoinCodes/$(d.joinCode))
+        && get(/databases/$(database)/documents/courseJoinCodes/$(d.joinCode)).data.courseId == courseId;
+    }
+
+    match /universities/{uniId} {
+      allow read: if true;
+      allow write: if isSuperAdmin();
+
+      // The university's own admin can change only its list of departments.
+      allow update: if isUniAdmin(uniId)
+                    && request.resource.data.diff(resource.data).affectedKeys()
+                         .hasOnly(['departments'])
+                    && request.resource.data.departments is list
+                    && request.resource.data.departments.size() <= 100;
+    }
+
+    // Invites: the document id is the invited email in lowercase.
+    match /invites/{inviteId} {
+      allow get: if signedIn() && (
+        (emailVerified() && inviteId == myEmail())
+        || isSuperAdmin()
+        || (isAdminAny()
+            && (resource == null
+                || resource.data.universityId == me().universityId))
+      );
+
+      allow list: if signedIn()
+                  && (isSuperAdmin() || isUniAdmin(resource.data.universityId));
+
+      allow create: if signedIn()
+                    && inviteOk(request.resource.data)
+                    && request.resource.data.email == inviteId
+                    && request.resource.data.invitedBy == request.auth.uid;
+
+      allow update: if signedIn() && (
+        // The inviter re-invites or revokes (never a claimed invite).
+        (resource.data.status in ['pending', 'revoked']
+         && inviteOk(request.resource.data)
+         && request.resource.data.email == resource.data.email
+         && (isSuperAdmin()
+             || (isUniAdmin(resource.data.universityId)
+                 && request.resource.data.universityId == resource.data.universityId)))
+        ||
+        // The invited person (verified email) accepts it.
+        (emailVerified()
+         && inviteId == myEmail()
+         && resource.data.status == 'pending'
+         && request.resource.data.status == 'claimed'
+         && request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['status', 'claimedBy', 'claimedAt'])
+         && request.resource.data.claimedBy == request.auth.uid
+         && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.role
+              == resource.data.role)
+      );
+
+      allow delete: if false;
+    }
+
+    match /users/{uid} {
+      // Owner, super admin, or the admin of the same university (profile
+      // only: a student's academic data below stays private to the owner).
+      allow read: if signedIn()
+                  && (request.auth.uid == uid
+                      || isSuperAdmin()
+                      || isUniAdmin(resource.data.universityId));
+
+      allow create: if signedIn()
+                    && request.auth.uid == uid
+                    && request.resource.data.role == 'student'
+                    && request.resource.data.isActive == true
+                    && universityOk(request.resource.data.universityId)
+                    && emailDomainOk(request.resource.data.universityId)
+                    && validProfileText(request.resource.data)
+                    && studentIdLockOk(request.resource.data, uid);
+
+      // The owner edits their profile (never role / isActive). When the
+      // student ID or the university changes, the matching lock must be
+      // written in the same batch. A suspended account cannot edit.
+      allow update: if signedIn()
+                    && request.auth.uid == uid
+                    && activeUser()
+                    && request.resource.data.role == resource.data.role
+                    && request.resource.data.isActive == resource.data.isActive
+                    && (request.resource.data.universityId == resource.data.universityId
+                        || (resource.data.universityId == null
+                            && request.resource.data.universityId != null
+                            && universityOk(request.resource.data.universityId)
+                            && emailDomainOk(request.resource.data.universityId)))
+                    && validProfileText(request.resource.data)
+                    && ((request.resource.data.get('studentId', '') == resource.data.get('studentId', '')
+                         && request.resource.data.get('universityId', null) == resource.data.get('universityId', null))
+                        || studentIdLockOk(request.resource.data, uid));
+
+      // Accepting an invite: a student with a verified email becomes the
+      // invited role, in the invited university, and nothing else changes.
+      allow update: if signedIn()
+                    && request.auth.uid == uid
+                    && emailVerified()
+                    && resource.data.role == 'student'
+                    && request.resource.data.isActive == resource.data.isActive
+                    && exists(/databases/$(database)/documents/invites/$(myEmail()))
+                    && get(/databases/$(database)/documents/invites/$(myEmail())).data.status == 'pending'
+                    && request.resource.data.role
+                         == get(/databases/$(database)/documents/invites/$(myEmail())).data.role
+                    && request.resource.data.universityId
+                         == get(/databases/$(database)/documents/invites/$(myEmail())).data.universityId
+                    && request.resource.data.diff(resource.data).affectedKeys()
+                         .hasOnly(['role', 'universityId', 'updatedAt']);
+
+      // A university admin can suspend or re-activate students and teachers
+      // of their own university (and change nothing else about them).
+      allow update: if isUniAdmin(resource.data.universityId)
+                    && request.auth.uid != uid
+                    && resource.data.role in ['student', 'teacher']
+                    && request.resource.data.isActive is bool
+                    && request.resource.data.diff(resource.data).affectedKeys()
+                         .hasOnly(['isActive', 'updatedAt']);
+      allow update: if isSuperAdmin();
+      allow delete: if false;
+
+      // A student's academic data is private: only the owner can read or
+      // write it, and a suspended account cannot write.
+      match /courses/{courseId} {
+        allow read: if signedIn() && request.auth.uid == uid;
+        allow delete: if signedIn() && request.auth.uid == uid && activeUser();
+        allow create, update: if signedIn()
+                              && request.auth.uid == uid
+                              && activeUser()
+                              && validCourse(request.resource.data);
+      }
+
+      match /assignments/{assignmentId} {
+        allow read: if signedIn() && request.auth.uid == uid;
+        allow delete: if signedIn() && request.auth.uid == uid && activeUser();
+        allow create, update: if signedIn()
+                              && request.auth.uid == uid
+                              && activeUser()
+                              && validAssignment(request.resource.data);
+      }
+
+      match /attendance/{recordId} {
+        allow read: if signedIn() && request.auth.uid == uid;
+        allow delete: if signedIn() && request.auth.uid == uid && activeUser();
+        allow create, update: if signedIn()
+                              && request.auth.uid == uid
+                              && activeUser()
+                              && validAttendance(request.resource.data);
+      }
+
+      match /grades/{gradeId} {
+        allow read: if signedIn() && request.auth.uid == uid;
+        allow delete: if signedIn() && request.auth.uid == uid && activeUser();
+        allow create, update: if signedIn()
+                              && request.auth.uid == uid
+                              && activeUser()
+                              && validGrade(request.resource.data);
+      }
+
+      // The courses of the university this student joined.
+      match /enrollments/{courseId} {
+        allow read: if signedIn() && request.auth.uid == uid;
+        allow create, update: if signedIn()
+                              && request.auth.uid == uid
+                              && activeUser()
+                              && request.resource.data.courseId == courseId;
+        allow delete: if signedIn()
+                      && ((request.auth.uid == uid && activeUser())
+                          || isCourseTeacher(courseId)
+                          || isCourseUniAdmin(courseId));
+      }
+    }
+        // Profile pictures: a small JPEG as text. Only the owner writes it; the
+    // owner, their university admin and the super admin can read it.
+    match /userPhotos/{uid} {
+      allow get: if signedIn()
+                 && (request.auth.uid == uid
+                     || isSuperAdmin()
+                     || isUniAdmin(get(/databases/$(database)/documents/users/$(uid)).data.get('universityId', null)));
+      allow create, update: if signedIn()
+                            && request.auth.uid == uid
+                            && activeUser()
+                            && request.resource.data.keys().hasOnly(['data', 'updatedAt'])
+                            && request.resource.data.data is string
+                            && request.resource.data.data.size() <= 220000
+                            && request.resource.data.updatedAt == request.time;
+      allow delete: if signedIn() && request.auth.uid == uid;
+    }
+
+    // Student ID locks: one document per student ID of a university
+    // (id = {universityId}__{id in lowercase}). Written in the same batch as
+    // the profile. Nobody can change a lock; only its owner can release it.
+    match /studentIds/{lockId} {
+      // A signed-in user can check one lock (never list them).
+      allow get: if signedIn()
+                 && (resource == null || resource.data.uid == request.auth.uid);
+
+      allow create: if signedIn()
+                    && request.resource.data.keys().hasOnly(['uid', 'universityId', 'createdAt'])
+                    && request.resource.data.uid == request.auth.uid
+                    && request.resource.data.universityId is string
+                    && request.resource.data.createdAt == request.time
+                    && validStudentIdText(getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.studentId)
+                    && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.universityId
+                         == request.resource.data.universityId
+                    && lockId == request.resource.data.universityId + '__'
+                         + getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.studentId.lower();
+
+      allow update: if false;
+      allow delete: if signedIn() && resource.data.uid == request.auth.uid;
+    }
+
+    // University courses. Everyone in the university can read them; only the
+    // university's admin can create or change them.
+    match /masterCourses/{courseId} {
+      allow read: if signedIn()
+                  && (isSuperAdmin()
+                      || me().universityId == resource.data.universityId);
+      allow create: if validMasterCourse(request.resource.data);
+      allow update: if isUniAdmin(resource.data.universityId)
+                    && validMasterCourse(request.resource.data);
+      allow delete: if false;
+
+      match /announcements/{postId} {
+        allow read: if isCourseTeacher(courseId)
+                    || isCourseUniAdmin(courseId)
+                    || isEnrolled(courseId);
+        allow create: if isCourseTeacher(courseId)
+                      && validAnnouncement(request.resource.data)
+                      && request.resource.data.authorId == request.auth.uid;
+        allow update: if isCourseTeacher(courseId)
+                      && validAnnouncement(request.resource.data);
+        allow delete: if isCourseTeacher(courseId);
+      }
+
+      match /assignments/{assignmentId} {
+        allow read: if isCourseTeacher(courseId)
+                    || isCourseUniAdmin(courseId)
+                    || isEnrolled(courseId);
+        allow create: if isCourseTeacher(courseId)
+                      && validCourseAssignment(request.resource.data)
+                      && request.resource.data.authorId == request.auth.uid;
+        allow update: if isCourseTeacher(courseId)
+                      && validCourseAssignment(request.resource.data);
+        allow delete: if isCourseTeacher(courseId);
+
+        // What students hand in for this assignment, and their marks.
+        match /submissions/{studentUid} {
+          allow read: if isCourseTeacher(courseId)
+                      || isCourseUniAdmin(courseId)
+                      || (signedIn() && request.auth.uid == studentUid);
+
+          // A student hands in their work (a link to the file).
+          allow create: if signedIn()
+                        && request.auth.uid == studentUid
+                        && activeUser()
+                        && isEnrolled(courseId)
+                        && validStudentSubmission(request.resource.data, studentUid);
+
+          // A student hands in again, until the teacher has given marks.
+          allow update: if signedIn()
+                        && request.auth.uid == studentUid
+                        && activeUser()
+                        && isEnrolled(courseId)
+                        && resource.data.get('marks', null) == null
+                        && request.resource.data.diff(resource.data).affectedKeys()
+                             .hasOnly(['link', 'note', 'submittedAt', 'updatedAt'])
+                        && validResubmission(request.resource.data);
+
+          // The teacher gives marks, even if nothing was handed in.
+          allow create: if isCourseTeacher(courseId)
+                        && exists(/databases/$(database)/documents/masterCourses/$(courseId)/enrollments/$(studentUid))
+                        && request.resource.data.keys().hasOnly(['studentUid', 'studentName', 'studentNumber', 'marks', 'feedback', 'gradedAt', 'gradedBy'])
+                        && request.resource.data.studentUid == studentUid
+                        && marksOk(request.resource.data, courseId, assignmentId);
+          allow update: if isCourseTeacher(courseId)
+                        && request.resource.data.diff(resource.data).affectedKeys()
+                             .hasOnly(['marks', 'feedback', 'gradedAt', 'gradedBy'])
+                        && marksOk(request.resource.data, courseId, assignmentId);
+          allow delete: if isCourseTeacher(courseId);
+        }
+      }
+
+      // Quizzes, midterms and finals: the teacher creates them and enters
+      // each student's marks.
+      match /quizzes/{quizId} {
+        allow read: if isCourseTeacher(courseId)
+                    || isCourseUniAdmin(courseId)
+                    || isEnrolled(courseId);
+        allow create: if isCourseTeacher(courseId)
+                      && validQuiz(request.resource.data)
+                      && request.resource.data.authorId == request.auth.uid;
+        allow update: if isCourseTeacher(courseId)
+                      && validQuiz(request.resource.data);
+        allow delete: if isCourseTeacher(courseId);
+
+        match /results/{studentUid} {
+          allow read: if isCourseTeacher(courseId)
+                      || isCourseUniAdmin(courseId)
+                      || (signedIn() && request.auth.uid == studentUid);
+          allow create, update: if isCourseTeacher(courseId)
+                                && exists(/databases/$(database)/documents/masterCourses/$(courseId)/enrollments/$(studentUid))
+                                && validQuizResult(request.resource.data, courseId, quizId);
+          allow delete: if isCourseTeacher(courseId);
+        }
+      }
+
+      // How the course total is worked out. The teacher sets the weights;
+      // students of the course can read them.
+      match /settings/{docId} {
+        allow read: if isCourseTeacher(courseId)
+                    || isCourseUniAdmin(courseId)
+                    || isEnrolled(courseId);
+        allow create, update: if isCourseTeacher(courseId)
+                              && docId == 'grading'
+                              && validGradingSettings(request.resource.data);
+        allow delete: if isCourseTeacher(courseId);
+      }
+
+      // Official attendance of the whole class, one document per day
+      // (id = yyyy-MM-dd). Students cannot read it: it holds every
+      // classmate's mark. They read studentAttendance below instead.
+      match /attendance/{day} {
+        allow read: if isCourseTeacher(courseId)
+                    || isCourseUniAdmin(courseId);
+        allow create, update: if isCourseTeacher(courseId)
+                              && validOfficialAttendance(request.resource.data, day);
+        allow delete: if false;
+      }
+
+      // One student's own attendance marks (id = {uid}_{yyyy-MM-dd}).
+      // The teacher writes them; the student reads only their own.
+      match /studentAttendance/{recId} {
+        allow read: if isCourseTeacher(courseId)
+                    || isCourseUniAdmin(courseId)
+                    || (signedIn() && resource.data.studentUid == request.auth.uid);
+        allow create, update: if isCourseTeacher(courseId)
+                              && validStudentAttendance(request.resource.data, recId);
+        allow delete: if isCourseTeacher(courseId);
+      }
+
+      // Official grades, one document per student (id = student uid).
+      // Only the course's teacher writes it, and only for a student who
+      // joined the course. The student can read their own grade.
+      match /grades/{studentUid} {
+        allow read: if isCourseTeacher(courseId)
+                    || isCourseUniAdmin(courseId)
+                    || (signedIn() && request.auth.uid == studentUid);
+        allow create, update: if isCourseTeacher(courseId)
+                              && exists(/databases/$(database)/documents/masterCourses/$(courseId)/enrollments/$(studentUid))
+                              && validOfficialGrade(request.resource.data);
+        allow delete: if isCourseTeacher(courseId);
+      }
+
+      match /enrollments/{studentUid} {
+        allow read: if isCourseTeacher(courseId)
+                    || isCourseUniAdmin(courseId)
+                    || (signedIn() && request.auth.uid == studentUid);
+        allow create: if signedIn()
+                      && request.auth.uid == studentUid
+                      && validEnrollment(request.resource.data, courseId);
+        allow delete: if (signedIn() && request.auth.uid == studentUid && activeUser())
+                      || isCourseTeacher(courseId)
+                      || isCourseUniAdmin(courseId);
+      }
+
+      // The current join code: only the course's teacher and admin see it.
+      match /secrets/{secretId} {
+        allow read, write: if isCourseTeacher(courseId) || isCourseUniAdmin(courseId);
+      }
+    }
+
+    // The university's exam schedule. Everyone in the university can read
+    // it; only that university's admin can add, change or delete exams.
+    match /exams/{examId} {
+      allow read: if signedIn()
+                  && (isSuperAdmin()
+                      || me().universityId == resource.data.universityId);
+      allow create: if validExam(request.resource.data);
+      allow update: if isUniAdmin(resource.data.universityId)
+                    && validExam(request.resource.data);
+      allow delete: if isUniAdmin(resource.data.universityId);
+    }
+
+    // Join codes: a student can look up one code, but nobody can list them.
+    match /courseJoinCodes/{code} {
+      allow get: if signedIn()
+                 && (resource == null
+                     || me().universityId == resource.data.universityId);
+
+      allow create: if signedIn()
+                    && code.size() == 6
+                    && request.resource.data.courseId is string
+                    && (isCourseTeacher(request.resource.data.courseId)
+                        || isCourseUniAdmin(request.resource.data.courseId))
+                    && request.resource.data.universityId
+                         == get(/databases/$(database)/documents/masterCourses/$(request.resource.data.courseId)).data.universityId;
+
+      allow delete: if signedIn()
+                    && (isCourseTeacher(resource.data.courseId)
+                        || isCourseUniAdmin(resource.data.courseId));
+    }
+
+
+    // Super admin can change the role of an existing teacher or university admin.
+    match /users/{userId} {
+      allow update: if request.auth != null
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'superAdmin'
+        && resource.data.role in ['teacher', 'admin']
+        && request.resource.data.role in ['teacher', 'admin']
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role', 'updatedAt']);
+    }
+
+    // Super admin can change the role on an already-claimed invite.
+    match /invites/{email} {
+      allow update: if request.auth != null
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'superAdmin'
+        && resource.data.status == 'claimed'
+        && request.resource.data.role in ['teacher', 'admin']
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role', 'updatedAt']);
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
