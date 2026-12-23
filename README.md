@@ -4,7 +4,7 @@
 
 CampusMate is a role-based university management app built with Flutter and Firebase. It brings courses, attendance, assignments, quizzes, exams, timetables and GPA tracking into one place.
 
-**Live demo:** _add link_
+**Live demo:** https://campusmate-45941.web.app
 
 ## Features
 
@@ -62,7 +62,7 @@ firestore.rules  # Firestore security rules
 
 1. Clone the repository:
    ```bash
-   git clone https://github.com/YOUR_USERNAME/campusmate.git
+   git clone https://github.com/usmanhaider09/campusmate.git
    cd campusmate
    flutter pub get
    ```
@@ -98,4 +98,5 @@ App settings are in `lib/core/constants/app_config.dart`. When `enforceUniversit
 
 ## Authors
 
-- **Usman**: [GitHub](https://github.com/YOUR_USERNAME)
+- **Usman Haider**: [GitHub](https://github.com/usmanhaider09)
+- **Mavid Akbar**: [GitHub](https://github.com/mavid-afr)
